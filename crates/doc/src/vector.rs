@@ -110,9 +110,36 @@ pub struct Region {
     pub fills: Option<Vec<Paint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint_space: Option<RegionPaintSpace>,
+    /// The shared paint style `fills` follow: they hold a copy of its paints, kept current as a
+    /// layer's linked fills are. Without the style they are drawn as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_style: Option<crate::StyleId>,
+    /// Variables bound to `fills`, by field as a layer's paint bindings are named
+    /// (`fills/<i>/color`, `fills/<i>/stops/<j>/color`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bound: std::collections::BTreeMap<String, crate::VariableId>,
 }
 
 impl Region {
+    /// Whether the region's fills follow a shared style or variables.
+    pub fn is_linked(&self) -> bool {
+        self.fill_style.is_some() || !self.bound.is_empty()
+    }
+
+    /// Take `source`'s fills with what they follow (its style link and variable bindings): a region
+    /// cut or rebuilt from another keeps its paints live.
+    pub fn take_fills_of(&mut self, source: &Region) {
+        self.fills.clone_from(&source.fills);
+        self.fill_style.clone_from(&source.fill_style);
+        self.bound.clone_from(&source.bound);
+    }
+
+    /// The fills edited by hand: they follow no style or variable any more.
+    pub fn unlink(&mut self) {
+        self.fill_style = None;
+        self.bound.clear();
+    }
+
     /// Paint box and transform, falling back to the current node box for old or invalid metadata.
     pub fn paint_frame(&self, width: f64, height: f64) -> (f64, f64, Affine) {
         let Some(frame) = self.paint_space else { return (width, height, Affine::IDENTITY) };
@@ -145,6 +172,25 @@ struct Corner {
     cut2: f64,
 }
 
+/// Where point `v` turns between its two segments, for rounding it: `r` its radius, `s1`/`s2` the
+/// segments (`a1`/`a2` whether `v` is their `a` end), `c1`/`c2` them as curves running away from
+/// `v`, `u1`/`u2` the directions they leave in, `angle` between those, and `l1`/`l2` their lengths.
+struct Turn {
+    v: usize,
+    r: f64,
+    s1: usize,
+    a1: bool,
+    s2: usize,
+    a2: bool,
+    c1: CubicBez,
+    c2: CubicBez,
+    u1: Vec2,
+    u2: Vec2,
+    angle: f64,
+    l1: f64,
+    l2: f64,
+}
+
 /// One curve of a rounded point: its handles at its start (`ta`) and its end (`tb`), relative to
 /// those ends, and the point it ends at.
 struct CornerCurve {
@@ -164,6 +210,10 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
+    /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
+    /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
+    /// here, as the path alone can't keep them.
+    pub points: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -200,7 +250,7 @@ impl VectorNetwork {
         let mut regions = Vec::new();
         if closed && n > 2 {
             segments.push(Segment::line(n - 1, 0));
-            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, fills: None, paint_space: None });
+            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, ..Default::default() });
         }
         Self { vertices, segments, regions }
     }
@@ -289,7 +339,7 @@ impl VectorNetwork {
         }
         close_open(&mut net, &mut loop_segs, &mut all_loops, first_v, cur_v);
         if !all_loops.is_empty() {
-            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, fills: None, paint_space: None });
+            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, ..Default::default() });
         }
         net
     }
@@ -391,10 +441,11 @@ impl VectorNetwork {
     }
 
     /// The network with its rounded points drawn in: each sharp point with a corner radius becomes
-    /// an arc between its two segments (the radius shrinks so the arc fits in half of each
-    /// segment, like a polygon's corners). A curved segment is cut where the arc meets it and keeps
-    /// the rest of its curve, the arc leaving along its direction there. `None` when no point is
-    /// rounded.
+    /// an arc between its two segments. The radius shrinks so the arc fits: a segment whose other
+    /// end is rounded too is shared, half for each end, as a polygon's sides are, and one whose
+    /// other end stays sharp can be used whole (as in Figma, #2334). A curved segment is cut where
+    /// the arc meets it and keeps the rest of its curve, the arc leaving along its direction there.
+    /// `None` when no point is rounded.
     pub fn rounded(&self) -> Option<VectorNetwork> {
         self.rounded_smoothed(0.0)
     }
@@ -424,7 +475,9 @@ impl VectorNetwork {
                 *x = true;
             }
         }
-        let corners: Vec<Corner> = (0..self.vertices.len()).filter_map(|v| self.corner(v, incident.get(v)?, smoothing, &on_loop)).collect();
+        let turns: Vec<Option<Turn>> = (0..self.vertices.len()).map(|v| self.turn(v, incident.get(v)?)).collect();
+        let rounds: Vec<bool> = turns.iter().map(Option::is_some).collect();
+        let corners: Vec<Corner> = turns.iter().flatten().filter_map(|t| self.corner(t, smoothing, &on_loop, &rounds)).collect();
         let mut out = self.clone();
         for v in &mut out.vertices {
             v.radius = 0.0;
@@ -558,10 +611,9 @@ impl VectorNetwork {
         joining.next().is_none().then_some(first)
     }
 
-    /// How point `v` (its `incident` segments) is rounded, if it is: not where the two segments
-    /// run on smoothly or fold back. With `smoothing`, a point between two straight segments that
-    /// are both `on_loop` gets a smoothed corner.
-    fn corner(&self, v: usize, incident: &[(usize, bool)], smoothing: f64, on_loop: &[bool]) -> Option<Corner> {
+    /// How point `v` (its `incident` segments) turns, if it is rounded: it has a radius and two
+    /// segments that neither run on smoothly nor fold back there.
+    fn turn(&self, v: usize, incident: &[(usize, bool)]) -> Option<Turn> {
         let r = self.vertices.get(v)?.radius;
         let [(s1, a1), (s2, a2)] = *incident else { return None };
         if !(r > 0.0 && r.is_finite()) || s1 == s2 {
@@ -577,6 +629,23 @@ impl VectorNetwork {
         if !(l1 > 1e-9 && l2 > 1e-9) {
             return None;
         }
+        Some(Turn { v, r, s1, a1, s2, a2, c1, c2, u1, u2, angle, l1, l2 })
+    }
+
+    /// How far along segment `s` (`l` long) from its `a` end (`at_a`) or its `b` end the corner
+    /// there may reach: all of it when the other end stays sharp, half when that end is rounded
+    /// too (`rounds`, by point) and takes the other half.
+    fn room(&self, s: usize, at_a: bool, l: f64, rounds: &[bool]) -> f64 {
+        let far = self.segments.get(s).map(|x| if at_a { x.b } else { x.a });
+        if far.and_then(|f| rounds.get(f)).copied().unwrap_or(false) { l / 2.0 } else { l }
+    }
+
+    /// The corner of a rounded point (`p`, see [`Self::turn`]); it reaches along each segment as
+    /// far as [`Self::room`] allows (`rounds`: which points are rounded). With `smoothing`, a point
+    /// between two straight segments that are both `on_loop` gets a smoothed corner.
+    fn corner(&self, p: &Turn, smoothing: f64, on_loop: &[bool], rounds: &[bool]) -> Option<Corner> {
+        let &Turn { v, r, s1, a1, s2, a2, c1, c2, u1, u2, angle, l1, l2 } = p;
+        let reach = self.room(s1, a1, l1, rounds).min(self.room(s2, a2, l2, rounds));
         let own = |at_a: bool, t: f64| if at_a { t } else { 1.0 - t };
         let closed = |s: usize| on_loop.get(s).copied().unwrap_or(false);
         if smoothing > 0.0
@@ -584,7 +653,7 @@ impl VectorNetwork {
             && is_line(&c2)
             && closed(s1)
             && closed(s2)
-            && let Some(curves) = figcraft_geom::smoothed_corner(c1.p0, u1, u2, l1.min(l2) / 2.0, r, smoothing)
+            && let Some(curves) = figcraft_geom::smoothed_corner(c1.p0, u1, u2, reach, r, smoothing)
             && let (Some(first), Some(last)) = (curves.first(), curves.last())
         {
             let (a, b) = (first.p0, last.p3);
@@ -595,7 +664,7 @@ impl VectorNetwork {
             let (cut1, cut2) = ((a - c1.p0).hypot() / l1, (b - c2.p0).hypot() / l2);
             return Some(Corner { v, s1, s1_at_a: a1, s2, s2_at_a: a2, a, chain, cut1: own(a1, cut1), cut2: own(a2, cut2) });
         }
-        let t = (r / (angle / 2.0).tan()).min(l1.min(l2) / 2.0);
+        let t = (r / (angle / 2.0).tan()).min(reach);
         let ((a, d1, k1), (b, d2, k2)) = (trim(&c1, t, l1), trim(&c2, t, l2));
         // A cubic arc: handles of 4/3·tan(φ/4)·ρ along each end's direction, φ the turn between
         // them and ρ the radius of the circle through both ends (the corner radius between lines).
@@ -674,11 +743,8 @@ impl VectorNetwork {
     /// The stroke path: segments chained into maximal open runs (vertices of degree 2 continue a
     /// run); closed loops come out closed.
     pub fn stroke_path(&self) -> BezPath {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path();
-        }
         let mut path = BezPath::new();
-        for run in self.runs(&|_| false) {
+        for run in self.stroke_path_runs() {
             path.extend(run.path.elements().iter().copied());
         }
         path
@@ -692,6 +758,15 @@ impl VectorNetwork {
             return r.stroke_runs();
         }
         self.runs(&|v| self.vertices.get(v).is_some_and(|x| x.join.is_some()))
+    }
+
+    /// The runs of [`Self::stroke_path`], one per subpath in the same order (rounded points drawn
+    /// in), with the points each passes through.
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
     }
 
     /// Segments chained into runs: a run goes on through points of degree 2 unless `breaks` says
@@ -747,6 +822,7 @@ impl VectorNetwork {
                 let mut path = BezPath::new();
                 path.move_to(start.point());
                 let mut cur = v0;
+                let mut points = vec![v0];
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -759,6 +835,7 @@ impl VectorNetwork {
                     let Some(s) = self.segments.get(i) else { break };
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
+                    points.push(cur);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -766,7 +843,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
             }
         }
         out
