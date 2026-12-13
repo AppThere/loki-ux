@@ -4,11 +4,14 @@
 //! list (dragging pages, dividers). Rows the documentation is silent on say so and pin today's
 //! behaviour. What the gestures do to the document is in the engine's `panels_behaviour_tests`.
 
+use std::sync::{Arc, Mutex};
+
 use egui::{Event, Id, Modifiers, Pos2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
 
+use crate::Services;
 use crate::layers_drag_tests::Ui;
 
 fn id(v: serde_json::Value) -> NodeId {
@@ -687,6 +690,68 @@ fn the_page_menu_sets_the_opening_page_and_not_on_dividers() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// Right-clicks `at` in the pages list and returns the menu's "Copy link to page" item, if shown.
+fn copy_link_item(u: &mut Ui, at: Pos2) -> Option<Pos2> {
+    u.frame(vec![
+        Event::PointerMoved(at),
+        Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    u.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    let shapes: Vec<egui::Shape> = u.frame_output(vec![]).shapes.into_iter().map(|c| c.shape).collect();
+    crate::live_tests::has_text(&shapes, "Copy link to page").then(|| crate::live_tests::text_center(&shapes, "Copy link to page"))
+}
+
+/// The pages list's menu offers "Copy link to page" on a page and not on a divider, and using it
+/// copies the page's node link to the clipboard and shows a toast without moving the viewer's page (#2379).
+#[test]
+fn the_page_menu_copies_link_to_page_and_not_on_dividers() {
+    let mut s = Session::new();
+    let p1 = s.page().unwrap();
+    let p2 = id(s.execute("page.add", &json!({})).unwrap());
+    let div = id(s.execute("page.add", &json!({"name": "-"})).unwrap());
+    s.execute("page.move", &json!({"id": div, "index": 1})).unwrap();
+    s.execute("page.select", &json!({"id": p1})).unwrap();
+    let mut u = Ui::new(s);
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    struct Clip(Arc<Mutex<Vec<String>>>);
+    impl Services for Clip {
+        fn clipboard_set_text(&mut self, s: &str) {
+            self.0.lock().unwrap().push(s.to_string());
+        }
+    }
+    u.app.services = Box::new(Clip(copied.clone()));
+    let (r1, r2) = (page_row(&mut u, p1, p2), page_row(&mut u, p2, p1));
+    let mid = Pos2::new(r1.x, (r1.y + r2.y) / 2.0);
+    u.app.session.execute("page.select", &json!({"id": p1})).unwrap();
+    u.frame(vec![]);
+
+    // A divider has no "Copy link to page" menu item.
+    assert_eq!(copy_link_item(&mut u, mid), None, "a divider has no such item");
+    u.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+
+    // A normal page has "Copy link to page".
+    let item = copy_link_item(&mut u, r2).expect("a page has the item (and its menu is open)");
+    u.frame(vec![Event::PointerMoved(item)]);
+    u.button(item, true);
+    u.button(item, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+
+    // Checks:
+    // 1. Link format is `figcraft://node/<p2_id>`
+    assert_eq!(*copied.lock().unwrap(), vec![format!("figcraft://node/{}", p2.0)]);
+    // 2. Toast "Link copied" is shown
+    assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Link copied"));
+    // 3. Document opening page and viewer's current page are unaffected
+    assert_ne!(u.app.session.doc().unwrap().current_page, Some(p2));
+    assert_eq!(u.app.session.page().unwrap(), p1);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
 /// The y of the line between the pages and the layers, above the layers' row at `layer` (found by
 /// the resize cursor it shows when hovered).
 fn pages_edge_at(u: &mut Ui, layer: f32) -> f32 {
@@ -886,6 +951,64 @@ fn search_fields_keep_their_text_in_the_middle() {
     assert!(off < 1.0, "Search assets is {off} points off the middle");
 }
 
+#[test]
+fn a_shift_range_across_frames_keeps_a_frame_and_not_its_covered_children() {
+    let mut s = Session::new();
+    let frame1 = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Frame 1"})).unwrap());
+    let rect2 = rect(&mut s, "Rect 2", 0.0, Some(frame1));
+    let rect3 = rect(&mut s, "Rect 3", 30.0, Some(frame1));
+    let frame2 = id(s.execute("frame.create", &json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Frame 2"})).unwrap());
+    let rect4 = rect(&mut s, "Rect 4", 0.0, Some(frame2));
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.extend([frame1, frame2]);
+    u.frame(vec![]);
+    let (row4, row2) = (u.row_at(rect4), u.row_at(rect2));
+    click(&mut u, row4, Modifiers::NONE);
+    click(&mut u, row2, SHIFT);
+    assert_eq!(
+        sorted(u.app.session.selection()),
+        sorted(vec![rect4, frame1]),
+        "the range keeps Frame 1 and drops its covered children {rect3:?} and {rect2:?}"
+    );
+}
+
+#[test]
+fn a_second_shift_click_after_a_reverse_cross_frame_range_extends_the_range() {
+    let mut s = Session::new();
+    let frame1 = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Frame 1"})).unwrap());
+    let rect2 = rect(&mut s, "Rect 2", 0.0, Some(frame1));
+    let rect3 = rect(&mut s, "Rect 3", 30.0, Some(frame1));
+    let frame2 = id(s.execute("frame.create", &json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Frame 2"})).unwrap());
+    let rect4 = rect(&mut s, "Rect 4", 0.0, Some(frame2));
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.extend([frame1, frame2]);
+    u.frame(vec![]);
+    let (row2, row4, row3) = (u.row_at(rect2), u.row_at(rect4), u.row_at(rect3));
+    click(&mut u, row2, Modifiers::NONE);
+    click(&mut u, row4, SHIFT);
+    assert_eq!(sorted(u.app.session.selection()), sorted(vec![rect4, frame1]));
+    // Rows run Frame 2, Rect 4, Frame 1, Rect 3, Rect 2: the range from Rect 2 to Rect 3 is those two.
+    click(&mut u, row3, SHIFT);
+    assert_eq!(sorted(u.app.session.selection()), sorted(vec![rect3, rect2]), "the range still runs from Rect 2, not a toggle");
+}
+
+#[test]
+fn a_shift_range_inside_one_frame_is_unchanged() {
+    let mut s = Session::new();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "F"})).unwrap());
+    let kids = [0.0, 30.0, 60.0].map(|x| rect(&mut s, "k", x, Some(frame)));
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(frame);
+    u.frame(vec![]);
+    let (first, last) = (u.row_at(kids[0]), u.row_at(kids[2]));
+    click(&mut u, first, Modifiers::NONE);
+    click(&mut u, last, SHIFT);
+    assert_eq!(sorted(u.app.session.selection()), sorted(kids.to_vec()));
+}
+
 /// The centre of `id`'s icon, a top-level row: the row's left edge is the first point from the
 /// left at which the pointer is over it, and the icon's centre is 8 (margin) + 4 + 22 points
 /// further right.
@@ -981,4 +1104,65 @@ fn an_icon_double_click_becomes_the_range_anchor() {
     let d_row = u.row_at(d);
     click(&mut u, d_row, SHIFT);
     assert_eq!(sorted(u.app.session.selection()), sorted(vec![b, c, d]), "the range from the icon's layer");
+}
+
+/// Forty rectangles (the first made is the last row) in a window 800 wide, where the toolbar
+/// reaches over the Layers panel beside the canvas; what the toolbar covers, and the x of the
+/// rows' eyes.
+fn long_list_under_the_toolbar() -> (Ui, Vec<NodeId>, egui::Rect, f32) {
+    let mut s = Session::new();
+    let ids: Vec<_> = (0..40).map(|i| rect(&mut s, &format!("r{i}"), 0.0, None)).collect();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let bar = crate::toolbar::covered(crate::toolbar::kind(&u.app), &u.app, &u.ctx, u.app.canvas.rect);
+    // The eye's column: 24 in from the panel's edge by the canvas.
+    let eye = u.app.canvas.rect.min.x - 24.0;
+    assert!(bar.x_range().contains(eye), "the toolbar {bar:?} reaches over the eyes at {eye}");
+    (u, ids, bar, eye)
+}
+
+fn children(u: &Ui) -> Vec<NodeId> {
+    u.app.session.doc().unwrap().node(u.app.session.page().unwrap()).unwrap().children.clone()
+}
+
+/// Scrolled to its end, the list's last row comes clear of the toolbar reaching over the panel, and
+/// its eye and padlock take the clicks.
+#[test]
+fn the_last_rows_eye_scrolls_clear_of_the_toolbar() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10000.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    u.frame(vec![Event::PointerMoved(egui::pos2(150.0, 500.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let last = u.row_at(ids[0]);
+    assert!(last.y + 12.0 < bar.min.y, "the last row at {last:?} clears the toolbar {bar:?}");
+    click(&mut u, Pos2::new(eye, last.y), Modifiers::NONE);
+    assert!(!u.app.session.doc().unwrap().node(ids[0]).unwrap().visible, "the last row's eye hid its layer");
+    // The padlock is beside the eye, 22 nearer the name.
+    click(&mut u, Pos2::new(eye - 22.0, last.y), Modifiers::NONE);
+    assert!(u.app.session.doc().unwrap().node(ids[0]).unwrap().locked, "the last row's padlock locked its layer");
+}
+
+/// A layer dragged and released over the toolbar, where it reaches over the Layers panel, lands
+/// nowhere.
+#[test]
+fn a_layer_released_over_the_toolbar_stays_where_it_was() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let before = children(&u);
+    let from = u.row_at(ids[39]);
+    let to = Pos2::new(eye, bar.center().y);
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(children(&u), before, "the release over the toolbar moved no layer");
 }
