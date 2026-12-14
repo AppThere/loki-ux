@@ -1,6 +1,8 @@
 //! Document inspection as JSON, so agents can verify their work without screenshots.
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind, StrokeJoin, TextData, TextDecoration};
+use figcraft_doc::{
+    Document, Node, NodeId, NodeKind, StrokeCap, StrokeJoin, TextAlignV, TextCase, TextData, TextDecoration, TextPosition, TextStyle,
+};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -26,23 +28,32 @@ pub const NODE_KEYS: &[&str] = &[
     "componentPropertyDefinitions",
     "constraints",
     "cornerRadius",
+    "cornerStyle",
     "cornerSmoothing",
+    "dashCap",
     "dashes",
     "description",
     "devChanged",
     "devNote",
     "devResources",
     "devStatus",
+    "docsUrl",
+    "dynamicStroke",
     "effects",
+    "endCap",
     "exports",
+    "exposedInstance",
+    "features",
     "fills",
     "flows",
     "fontFamily",
     "fontSize",
     "fontStyle",
+    "fontWeight",
     "fontVariations",
     "gridCell",
     "grids",
+    "guid",
     "hangingList",
     "hangingPunctuation",
     "height",
@@ -64,6 +75,7 @@ pub const NODE_KEYS: &[&str] = &[
     "locked",
     "mainComponent",
     "mainComponentName",
+    "markdown",
     "maskType",
     "maxHeight",
     "maxLines",
@@ -76,13 +88,18 @@ pub const NODE_KEYS: &[&str] = &[
     "opacity",
     "operandOperation",
     "overrides",
+    "paragraphIndent",
+    "paragraphSpacing",
     "pluginData",
     "pointCount",
+    "propertyReferences",
     "rotation",
     "sectionContentsHidden",
     "segments",
+    "showMask",
     "sizing",
     "slot",
+    "startCap",
     "strokeAlign",
     "strokeJoin",
     "strokeSides",
@@ -91,7 +108,9 @@ pub const NODE_KEYS: &[&str] = &[
     "styledRuns",
     "styles",
     "textAlign",
+    "textAlignVertical",
     "textAutoResize",
+    "textCase",
     "textDecoration",
     "textDecorationColor",
     "textDecorationOffset",
@@ -100,12 +119,16 @@ pub const NODE_KEYS: &[&str] = &[
     "textDecorationThickness",
     "textDirection",
     "textPath",
+    "textPosition",
+    "textStyleChanges",
     "textStyleRanges",
     "type",
+    "variableModes",
     "vertices",
     "visible",
     "width",
     "widthProfile",
+    "wordBreak",
     "wrapStyle",
     "x",
     "y",
@@ -179,6 +202,11 @@ fn node_json_in(doc: &Document, id: NodeId, depth: usize, options: &InspectOptio
     let Some(o) = v.as_object_mut() else { return v };
     insert_prop(o, options, "name", || json!(n.name));
     insert_prop(o, options, "type", || json!(n.kind.type_name()));
+    // The layer's generation token (see `figcraft_doc::NodeGuid`): layers from files saved before
+    // tokens existed have none and report no `guid`, like the other sparse keys.
+    if !n.guid.is_zero() {
+        insert_prop(o, options, "guid", || json!(n.guid.to_string()));
+    }
     if options.explicit("visible") {
         insert_prop(o, options, "visible", || json!(n.visible));
     }
@@ -193,7 +221,16 @@ fn node_json_in(doc: &Document, id: NodeId, depth: usize, options: &InspectOptio
         insert_prop(o, options, "pluginData", || json!(n.plugin_data));
     }
     match &n.kind {
-        NodeKind::Text(t) => text_props(t, o, options),
+        NodeKind::Text(t) => {
+            text_props(t, o, options);
+            // What linked chars set unlike their text styles (their local changes), by field.
+            if options.includes("textStyleChanges") {
+                let changes = crate::style_vars::text_style_changes(doc, n.id, t.spans().into_iter().map(|(_, _, s)| s));
+                if !changes.is_empty() {
+                    o.insert("textStyleChanges".into(), json!(changes));
+                }
+            }
+        }
         _ => kind_props(doc, n, o, options),
     }
     if !n.children.is_empty() {
@@ -263,6 +300,11 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         if !n.stroke.dashes.is_empty() {
             insert_prop(o, options, "dashes", || json!(n.stroke.dashes));
         }
+        for (k, cap) in [("startCap", n.stroke.cap_start), ("endCap", n.stroke.cap_end)] {
+            if cap != StrokeCap::None {
+                insert_prop(o, options, k, || json!(cap));
+            }
+        }
         if let Some(cap) = n.stroke.dash_cap {
             insert_prop(o, options, "dashCap", || json!(cap));
         }
@@ -280,9 +322,15 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         if let Some(b) = &n.stroke.brush {
             insert_prop(o, options, "brush", || camel(serde_json::to_value(b).unwrap_or(Value::Null)));
         }
+        if let Some(d) = &n.stroke.dynamic {
+            insert_prop(o, options, "dynamicStroke", || json!(d));
+        }
     }
     if !n.effects.is_empty() {
         insert_prop(o, options, "effects", || camel(serde_json::to_value(&n.effects).unwrap_or(Value::Null)));
+    }
+    if n.kind.has_independent_corners() && (!n.corners.style.is_round() || options.explicit("cornerStyle")) {
+        insert_prop(o, options, "cornerStyle", || json!(n.corners.style));
     }
     if n.corners.radii.iter().any(|r| *r > 0.0) {
         insert_prop(o, options, "cornerRadius", || match n.corners.uniform() {
@@ -349,6 +397,7 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     if n.is_mask {
         insert_prop(o, options, "isMask", || json!(true));
         insert_prop(o, options, "maskType", || json!(n.mask_type.id()));
+        insert_prop(o, options, "showMask", || json!(n.show_mask));
     }
     if !n.grids.is_empty() {
         insert_prop(o, options, "grids", || camel(serde_json::to_value(&n.grids).unwrap_or(Value::Null)));
@@ -358,6 +407,9 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     }
     if let Some(b) = &n.board {
         insert_prop(o, options, "board", || serde_json::to_value(b).unwrap_or(Value::Null));
+    }
+    if let Some(md) = &n.markdown {
+        insert_prop(o, options, "markdown", || json!(md.as_str()));
     }
     if !n.annotations.is_empty() {
         insert_prop(o, options, "annotations", || serde_json::to_value(&n.annotations).unwrap_or(Value::Null));
@@ -382,6 +434,15 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     }
     if !n.bound.is_empty() {
         insert_prop(o, options, "boundVariables", || json!(n.bound));
+    }
+    if !n.var_modes.is_empty() {
+        insert_prop(o, options, "variableModes", || json!(n.var_modes));
+    }
+    if !n.prop_refs.is_empty() {
+        insert_prop(o, options, "propertyReferences", || json!(n.prop_refs));
+    }
+    if n.exposed {
+        insert_prop(o, options, "exposedInstance", || json!(true));
     }
     if !n.overrides.is_empty() {
         insert_prop(o, options, "overrides", || json!(n.overrides));
@@ -410,6 +471,7 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
     });
     insert_prop(o, options, "fontFamily", || json!(t.style.font_family));
     insert_prop(o, options, "fontStyle", || json!(t.style.font_style));
+    insert_prop(o, options, "fontWeight", || json!(t.style.weight()));
     insert_prop(o, options, "fontSize", || json!(t.style.font_size));
     if !t.style.variations.is_empty() {
         insert_prop(o, options, "fontVariations", || json!(t.style.variations));
@@ -417,7 +479,20 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
     insert_prop(o, options, "lineHeight", || json!(t.style.line_height.label()));
     insert_prop(o, options, "letterSpacing", || json!(t.style.letter_spacing.label()));
     insert_prop(o, options, "textAlign", || json!(t.align_h));
+    if t.align_v != TextAlignV::default() {
+        insert_prop(o, options, "textAlignVertical", || json!(t.align_v));
+    }
     insert_prop(o, options, "textAutoResize", || json!(t.auto_resize));
+    insert_prop(o, options, "wordBreak", || json!(t.word_break));
+    case_props(&t.style, o, options);
+    for (k, v) in [("paragraphSpacing", t.paragraph_spacing), ("paragraphIndent", t.paragraph_indent)] {
+        if v != 0.0 {
+            insert_prop(o, options, k, || json!(v));
+        }
+    }
+    if !t.features.is_empty() {
+        insert_prop(o, options, "features", || json!(t.features));
+    }
     if t.max_lines > 0 {
         insert_prop(o, options, "maxLines", || json!(t.max_lines));
     }
@@ -488,6 +563,16 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
     }
 }
 
+/// The base style's case and position, when not the defaults.
+fn case_props(s: &TextStyle, o: &mut serde_json::Map<String, Value>, options: &InspectOptions) {
+    if s.case != TextCase::default() {
+        insert_prop(o, options, "textCase", || json!(s.case));
+    }
+    if s.position != TextPosition::None {
+        insert_prop(o, options, "textPosition", || json!(s.position));
+    }
+}
+
 fn kind_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, options: &InspectOptions) {
     match &n.kind {
         NodeKind::Ellipse { start, sweep, inner } if (*sweep).abs() < std::f64::consts::TAU - 1e-9 || *inner > 0.0 => {
@@ -510,11 +595,16 @@ fn kind_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, 
                 insert_prop(o, options, "componentProperties", || json!(props));
             }
         }
-        NodeKind::Component { description, props, .. } => {
+        NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => {
             if !description.is_empty() {
                 insert_prop(o, options, "description", || json!(description));
             }
-            if !props.is_empty() {
+            if !n.docs_url().is_empty() {
+                insert_prop(o, options, "docsUrl", || json!(n.docs_url()));
+            }
+            if let NodeKind::Component { props, .. } = &n.kind
+                && !props.is_empty()
+            {
                 insert_prop(o, options, "componentPropertyDefinitions", || serde_json::to_value(props).unwrap_or(Value::Null));
             }
         }
@@ -550,6 +640,9 @@ fn paints(p: &[figcraft_color::Paint]) -> Value {
                     }
                     if !x.visible {
                         v["visible"] = json!(false);
+                    }
+                    if !x.show_in_export {
+                        v["showInExport"] = json!(false);
                     }
                     v
                 }
