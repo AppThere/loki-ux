@@ -12,6 +12,7 @@ workflows:
     '.github/workflows/lockfile.yml':
         - 'actions/checkout@v7.0.1'
         - 'step-security/harden-runner@v2.23.0'
+    '.github/workflows/loki-ux.yml': []
     '.github/workflows/nightly-dispatch.yml': []
     '.github/workflows/nightly-macos.yml':
         - 'actions/checkout@v7.0.1'
