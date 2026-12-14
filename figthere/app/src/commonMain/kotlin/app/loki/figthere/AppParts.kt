@@ -42,20 +42,20 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.unit.dp
-import app.loki.kit.CanvasInput
-import app.loki.kit.CanvasPhase
-import app.loki.kit.CanvasView
-import app.loki.kit.ColorPickerDialog
-import app.loki.kit.ColorWell
-import app.loki.kit.DockPanel
-import app.loki.kit.EngineClient
-import app.loki.kit.InputDevice
-import app.loki.kit.ModifierChips
-import app.loki.kit.NumberChip
-import app.loki.kit.RailTool
-import app.loki.kit.WorkspaceContext
-import app.loki.kit.hexOf
-import app.loki.kit.parseHex
+import com.appthere.loki.kit.CanvasInput
+import com.appthere.loki.kit.CanvasPhase
+import com.appthere.loki.kit.CanvasView
+import com.appthere.loki.kit.ColorPickerDialog
+import com.appthere.loki.kit.ColorWell
+import com.appthere.loki.kit.DockPanel
+import com.appthere.loki.kit.EngineClient
+import com.appthere.loki.kit.InputDevice
+import com.appthere.loki.kit.ModifierChips
+import com.appthere.loki.kit.NumberChip
+import com.appthere.loki.kit.RailTool
+import com.appthere.loki.kit.WorkspaceContext
+import com.appthere.loki.kit.hexOf
+import com.appthere.loki.kit.parseHex
 import com.composables.icons.lucide.FileStack
 import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.Lucide
@@ -175,19 +175,19 @@ private fun selectedNode(state: JsonElement?): JsonElement? {
 fun ToolFooter(state: JsonElement?, run: (String, JsonObject) -> Unit) {}
 
 // Open and Save are the desktop front end's file dialogs; the engine takes paths.
-val APP_ACTIONS: List<app.loki.kit.RibbonItem> = listOf(
-    app.loki.kit.RibbonItem("app.open", "Open…", ""),
-    app.loki.kit.RibbonItem("app.save", "Save", ""),
-    app.loki.kit.RibbonItem("app.saveAs", "Save As…", ""),
-    app.loki.kit.RibbonItem("app.exportPng", "Export as PNG…", ""),
+val APP_ACTIONS: List<com.appthere.loki.kit.RibbonItem> = listOf(
+    com.appthere.loki.kit.RibbonItem("app.open", "Open…", ""),
+    com.appthere.loki.kit.RibbonItem("app.save", "Save", ""),
+    com.appthere.loki.kit.RibbonItem("app.saveAs", "Save As…", ""),
+    com.appthere.loki.kit.RibbonItem("app.exportPng", "Export as PNG…", ""),
 )
 val APP_ACTION_IDS: Set<String> = APP_ACTIONS.map { it.id }.toSet()
 
-fun withAppActions(tabs: List<app.loki.kit.RibbonTab>): List<app.loki.kit.RibbonTab> = app.loki.kit.addToFileMenu(tabs, APP_ACTIONS)
+fun withAppActions(tabs: List<com.appthere.loki.kit.RibbonTab>): List<com.appthere.loki.kit.RibbonTab> = com.appthere.loki.kit.addToFileMenu(tabs, APP_ACTIONS)
 
 private fun baseName(state: JsonElement?) = (docOf(state).str("name") ?: "Untitled").substringBeforeLast('.').ifBlank { "Untitled" }
 
-suspend fun appAction(id: String, state: JsonElement?, io: app.loki.kit.FileIo) {
+suspend fun appAction(id: String, state: JsonElement?, io: com.appthere.loki.kit.FileIo) {
     val path = docOf(state).str("path")
     fun exec(command: String, params: JsonObject) = buildJsonObject { put("command", command); put("params", params) }
     suspend fun saveTo(p: String, command: String, params: JsonObject) {
@@ -311,7 +311,7 @@ class CanvasTools {
         ws.call("engine.execute", buildJsonObject { put("command", "text.edit.selection"); put("params", JsonObject(emptyMap())) }) { text = parseTextEdit(it) }
     }
 
-    private fun event(kind: String, p: app.loki.kit.CanvasPoint, i: CanvasInput) = buildJsonObject {
+    private fun event(kind: String, p: com.appthere.loki.kit.CanvasPoint, i: CanvasInput) = buildJsonObject {
         put("kind", kind); put("x", p.x); put("y", p.y)
         if (i.device == InputDevice.Pen) put("pressure", p.pressure.toDouble())
         put("shift", i.mods.shift); put("alt", i.mods.alt); put("cmd", i.mods.command)
@@ -399,11 +399,11 @@ class CanvasTools {
     }
 
     /** What the soft keyboard did, as the engine's editor hears it (a composition is a preedit until it is final). */
-    fun onIme(a: app.loki.kit.ImeAction, ws: WorkspaceContext) {
+    fun onIme(a: com.appthere.loki.kit.ImeAction, ws: WorkspaceContext) {
         when (a) {
-            is app.loki.kit.ImeAction.Backspace -> repeat(a.count) { ws.run("text.edit.key", buildJsonObject { put("key", "Backspace") }) {} }
-            is app.loki.kit.ImeAction.Commit -> ws.run("text.edit.insert", buildJsonObject { put("text", a.text) }) {}
-            is app.loki.kit.ImeAction.Preedit -> ws.run("text.edit.preedit", buildJsonObject { put("text", a.text); a.cursor?.let { put("cursor", it) } }) {}
+            is com.appthere.loki.kit.ImeAction.Backspace -> repeat(a.count) { ws.run("text.edit.key", buildJsonObject { put("key", "Backspace") }) {} }
+            is com.appthere.loki.kit.ImeAction.Commit -> ws.run("text.edit.insert", buildJsonObject { put("text", a.text) }) {}
+            is com.appthere.loki.kit.ImeAction.Preedit -> ws.run("text.edit.preedit", buildJsonObject { put("text", a.text); a.cursor?.let { put("cursor", it) } }) {}
         }
     }
 }

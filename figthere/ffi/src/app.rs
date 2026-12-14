@@ -32,7 +32,10 @@ pub(crate) fn call(inner: &mut Inner, method: &str, params: Value) -> Result<Val
     if method == "engine.commands" {
         let mut list = inner.h.call(method, params)?;
         if let Some(a) = list.as_array_mut() {
-            for (id, label, what) in [("document.inspect", "Inspect Document", "the document: pages, layers, selection, history"), ("app.status", "App Status", "the app's status: tool in hand, zoom, undo depth")] {
+            for (id, label, what) in [
+                ("document.inspect", "Inspect Document", "the document: pages, layers, selection, history"),
+                ("app.status", "App Status", "the app's status: tool in hand, zoom, undo depth"),
+            ] {
                 a.push(json!({"id": id, "label": label, "menu": "", "shortcut": null, "params": "{}", "description": what, "undoable": false, "journal": false}));
             }
         }
